@@ -42,23 +42,16 @@ fn read_request_body(stream: &mut TcpStream) -> Vec<u8> {
     request[header_end + 4..request_end].to_vec()
 }
 
-fn serve_ollama_once(listener: TcpListener) -> Value {
+fn serve_ollama_once(listener: TcpListener, status: &str, response_body: Value) -> Value {
     let (mut stream, _) = listener.accept().expect("accept Ollama request");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .expect("set server timeout");
     let body = read_request_body(&mut stream);
-    let response_body = serde_json::to_vec(&json!({
-        "message": {
-            "role": "assistant",
-            "content": "整理后的演讲稿。"
-        },
-        "done": true
-    }))
-    .expect("serialize fake Ollama response");
+    let response_body = serde_json::to_vec(&response_body).expect("serialize fake response");
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response_body.len()
     )
     .expect("write HTTP response headers");
@@ -85,7 +78,19 @@ fn refine_sends_local_chat_request_and_saves_separate_draft() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Ollama");
     let address = listener.local_addr().expect("read fake Ollama address");
-    let server = thread::spawn(move || serve_ollama_once(listener));
+    let server = thread::spawn(move || {
+        serve_ollama_once(
+            listener,
+            "200 OK",
+            json!({
+                "message": {
+                    "role": "assistant",
+                    "content": "整理后的演讲稿。"
+                },
+                "done": true
+            }),
+        )
+    });
     let result = Command::new(env!("CARGO_BIN_EXE_text-to-speech"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -124,6 +129,58 @@ fn refine_sends_local_chat_request_and_saves_separate_draft() {
             .as_str()
             .unwrap()
             .contains("Do not add information")
+    );
+
+    fs::remove_dir_all(directory).expect("remove test directory");
+}
+
+#[test]
+fn refine_surfaces_ollama_errors_without_overwriting_existing_draft() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after Unix epoch")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "text-to-speech-ollama-error-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).expect("create test directory");
+    let input = directory.join("original.txt");
+    let output = directory.join("draft.txt");
+    fs::write(&input, "原始演讲稿。").expect("write input text");
+    fs::write(&output, "existing draft").expect("write existing draft");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Ollama");
+    let address = listener.local_addr().expect("read fake Ollama address");
+    let server = thread::spawn(move || {
+        serve_ollama_once(
+            listener,
+            "500 Internal Server Error",
+            json!({"error": "model not found"}),
+        )
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_text-to-speech"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "refine",
+            "--input",
+            input.to_str().expect("UTF-8 input path"),
+            "--output",
+            output.to_str().expect("UTF-8 output path"),
+            "--model",
+            "missing-model",
+            "--ollama-url",
+            &format!("http://{address}"),
+        ])
+        .output()
+        .expect("run refine command");
+    let _request = server.join().expect("join fake Ollama server");
+
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("model not found"));
+    assert_eq!(
+        fs::read_to_string(&output).expect("read existing draft"),
+        "existing draft"
     );
 
     fs::remove_dir_all(directory).expect("remove test directory");

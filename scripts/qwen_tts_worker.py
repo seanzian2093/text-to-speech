@@ -119,7 +119,11 @@ def make_handler(model: Qwen3TTSModel, model_path: str, device: str) -> type[Bas
                 return
 
             try:
-                payload = json.loads(self.rfile.read(content_length))
+                request_body = self.rfile.read(content_length)
+                if len(request_body) != content_length:
+                    self._send_json(400, {"error": "Request body ended before Content-Length."})
+                    return
+                payload = json.loads(request_body)
                 request = parse_synthesis_request(payload)
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 self._send_json(400, {"error": f"Invalid JSON request: {error}"})
@@ -141,7 +145,10 @@ def make_handler(model: Qwen3TTSModel, model_path: str, device: str) -> type[Bas
             self.send_header("Content-Length", str(len(audio)))
             self.send_header("X-Sample-Rate", str(sample_rate))
             self.end_headers()
-            self.wfile.write(audio)
+            try:
+                self.wfile.write(audio)
+            except BrokenPipeError:
+                LOGGER.info("Client disconnected before audio response was delivered")
 
         def log_message(self, format_string: str, *args: Any) -> None:
             LOGGER.info("%s - %s", self.address_string(), format_string % args)

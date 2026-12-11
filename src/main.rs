@@ -4,12 +4,16 @@ use std::io;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::json;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser)]
 #[command(version, about = "Local text-to-speech with Qwen3-TTS")]
@@ -44,6 +48,9 @@ struct RefineArgs {
     /// Local Ollama base URL (loopback only).
     #[arg(long, default_value = "http://127.0.0.1:11434")]
     ollama_url: String,
+    /// Maximum time to wait for Ollama, in seconds.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_seconds: u64,
 }
 
 #[derive(Args)]
@@ -94,9 +101,16 @@ struct GenerateArgs {
 
 #[derive(Args)]
 struct SynthesisArgs {
-    /// Text to synthesize.
-    #[arg(long)]
-    text: String,
+    /// Text to synthesize (mutually exclusive with --text-file).
+    #[arg(
+        long,
+        conflicts_with = "text_file",
+        required_unless_present = "text_file"
+    )]
+    text: Option<String>,
+    /// Read UTF-8 text to synthesize from a file (mutually exclusive with --text).
+    #[arg(long, conflicts_with = "text", required_unless_present = "text")]
+    text_file: Option<PathBuf>,
     /// Language of the generated speech.
     #[arg(long, default_value = "Chinese")]
     language: String,
@@ -109,6 +123,9 @@ struct SynthesisArgs {
     /// Destination WAV path.
     #[arg(long, default_value = "data/generated.wav")]
     output: PathBuf,
+    /// Maximum total time for synthesis, in seconds.
+    #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_seconds: u64,
 }
 
 fn main() {
@@ -140,13 +157,11 @@ fn refine(args: RefineArgs) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    if args.output.exists() && args.output.canonicalize()? == input_path {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Output must be different from the input file; the original is preserved.",
-        )
-        .into());
-    }
+    ensure_distinct_output(
+        &input_path,
+        &args.output,
+        "input file; the original is preserved",
+    )?;
 
     let original_text = fs::read_to_string(&input_path)?;
     if original_text.trim().is_empty() {
@@ -155,7 +170,7 @@ fn refine(args: RefineArgs) -> Result<(), Box<dyn Error>> {
 
     let endpoint = ollama_chat_endpoint(&args.ollama_url)?;
     let client = Client::builder()
-        .timeout(Duration::from_secs(10 * 60))
+        .timeout(Duration::from_secs(args.timeout_seconds))
         .build()?;
     let response = client
         .post(endpoint)
@@ -175,10 +190,15 @@ fn refine(args: RefineArgs) -> Result<(), Box<dyn Error>> {
         }))
         .send()
         .map_err(|error| {
+            let kind = if error.is_timeout() {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::ConnectionRefused
+            };
             io::Error::new(
-                io::ErrorKind::ConnectionRefused,
+                kind,
                 format!(
-                    "Cannot connect to local Ollama at {}. Ensure Ollama is running and the requested model is available. ({error})",
+                    "Ollama request to {} failed. Check that Ollama is running and the requested model is available. ({error})",
                     args.ollama_url
                 ),
             )
@@ -209,7 +229,7 @@ fn refine(args: RefineArgs) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(parent)?;
     }
 
-    fs::write(&args.output, refined_text)?;
+    save_bytes_atomically(&args.output, refined_text.as_bytes())?;
     println!(
         "Saved suggested revision to {}. Review it before synthesis.",
         args.output.display()
@@ -265,10 +285,10 @@ fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
-    let reference_audio = validate_synthesis(&args.synthesis)?;
+    let synthesis = validate_synthesis(&args.synthesis)?;
     let base_url = format!("http://127.0.0.1:{}", args.port);
     let client = Client::builder()
-        .timeout(Duration::from_secs(30 * 60))
+        .timeout(Duration::from_secs(args.synthesis.timeout_seconds))
         .build()?;
 
     let health_url = format!("{base_url}/health");
@@ -277,8 +297,13 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
         .timeout(Duration::from_secs(3))
         .send()
         .map_err(|error| {
+            let kind = if error.is_timeout() {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::ConnectionRefused
+            };
             io::Error::new(
-                io::ErrorKind::ConnectionRefused,
+                kind,
                 format!(
                     "Cannot reach the Qwen worker at {base_url}. Start it with `cargo run -- serve`. ({error})"
                 ),
@@ -292,12 +317,20 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let request = synthesis_request(&args.synthesis, reference_audio);
+    let request = synthesis_request(&args.synthesis, synthesis);
     let response = client
         .post(format!("{base_url}/synthesize"))
         .header(CONTENT_TYPE, "application/json")
         .json(&request)
-        .send()?;
+        .send()
+        .map_err(|error| {
+            let kind = if error.is_timeout() {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::ConnectionRefused
+            };
+            io::Error::new(kind, format!("Qwen synthesis request failed: {error}"))
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -317,22 +350,20 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let sample_rate = response
+    let response_sample_rate = response
         .headers()
         .get("x-sample-rate")
         .ok_or_else(|| io::Error::other("Qwen worker response has no sample rate"))?
         .to_str()?
         .to_owned();
     let audio = response.bytes()?;
-    validate_wav(&audio)?;
-
-    if let Some(parent) = args.synthesis.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let sample_rate = validate_wav(&audio)?;
+    if response_sample_rate.parse::<u32>()? != sample_rate {
+        return Err(
+            io::Error::other("Worker sample-rate header does not match the WAV data").into(),
+        );
     }
-
-    fs::write(&args.synthesis.output, audio)?;
+    save_bytes_atomically(&args.synthesis.output, &audio)?;
     println!(
         "Wrote {} (sample rate: {sample_rate} Hz)",
         args.synthesis.output.display()
@@ -342,7 +373,7 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn generate(args: GenerateArgs) -> Result<(), Box<dyn Error>> {
-    let reference_audio = validate_synthesis(&args.synthesis)?;
+    let synthesis = validate_synthesis(&args.synthesis)?;
     if !args.worker_script.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -351,14 +382,22 @@ fn generate(args: GenerateArgs) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    if let Some(parent) = args.synthesis.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let request = synthesis_request(&args.synthesis, reference_audio);
+    let parent = args
+        .synthesis
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let request = synthesis_request(&args.synthesis, synthesis);
     let request_bytes = serde_json::to_vec(&request)?;
+    let temporary_output = temporary_output_path(&args.synthesis.output)?;
+
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    ctrlc::set_handler(|| {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    })?;
+
     let mut child = Command::new(&args.python)
         .arg(&args.worker_script)
         .arg("--model")
@@ -366,41 +405,83 @@ fn generate(args: GenerateArgs) -> Result<(), Box<dyn Error>> {
         .arg("--device")
         .arg(&args.device)
         .arg("--once-output")
-        .arg(&args.synthesis.output)
+        .arg(&temporary_output)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
 
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(io::Error::other("Could not open Python worker stdin").into());
-    };
-    let write_result = stdin.write_all(&request_bytes);
-    drop(stdin);
-    if let Err(error) = write_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.into());
-    }
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        let Some(mut stdin) = child.stdin.take() else {
+            return Err(io::Error::other("Could not open Python worker stdin").into());
+        };
+        stdin.write_all(&request_bytes)?;
+        drop(stdin);
 
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(
-            io::Error::other(format!("One-shot Qwen worker exited with status {status}")).into(),
+        let status = wait_for_child(
+            &mut child,
+            Duration::from_secs(args.synthesis.timeout_seconds),
+        )?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "One-shot Qwen worker exited with status {status}"
+            ))
+            .into());
+        }
+
+        let audio = fs::read(&temporary_output)?;
+        let sample_rate = validate_wav(&audio)?;
+        fs::rename(&temporary_output, &args.synthesis.output)?;
+        let saved_audio = fs::read(&args.synthesis.output)?;
+        validate_wav(&saved_audio)?;
+        println!(
+            "Wrote {} (sample rate: {sample_rate} Hz)",
+            args.synthesis.output.display()
         );
-    }
+        Ok(())
+    })();
 
-    let audio = fs::read(&args.synthesis.output)?;
-    validate_wav(&audio)?;
-    println!("Wrote {}", args.synthesis.output.display());
-    Ok(())
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&temporary_output);
+    }
+    result
 }
 
-fn validate_synthesis(args: &SynthesisArgs) -> Result<PathBuf, Box<dyn Error>> {
-    if args.text.trim().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--text cannot be empty").into());
+struct ValidatedSynthesis {
+    text: String,
+    reference_audio: PathBuf,
+}
+
+fn validate_synthesis(args: &SynthesisArgs) -> Result<ValidatedSynthesis, Box<dyn Error>> {
+    let (text, text_source) = match (&args.text, &args.text_file) {
+        (Some(text), None) => (text.clone(), None),
+        (None, Some(path)) => {
+            let path = path.canonicalize()?;
+            if !path.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Text input is not a file: {}", path.display()),
+                )
+                .into());
+            }
+            (fs::read_to_string(&path)?, Some(path))
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Provide exactly one of --text or --text-file.",
+            )
+            .into());
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Synthesis text cannot be empty.",
+        )
+        .into());
     }
     if args.ref_text.trim().is_empty() {
         return Err(
@@ -419,21 +500,177 @@ fn validate_synthesis(args: &SynthesisArgs) -> Result<PathBuf, Box<dyn Error>> {
         )
         .into());
     }
-    Ok(reference_audio)
+    ensure_distinct_output(
+        &reference_audio,
+        &args.output,
+        "reference audio; the source recording is preserved",
+    )?;
+    if let Some(text_source) = text_source {
+        ensure_distinct_output(
+            &text_source,
+            &args.output,
+            "text input; the source file is preserved",
+        )?;
+    }
+    Ok(ValidatedSynthesis {
+        text,
+        reference_audio,
+    })
 }
 
-fn synthesis_request(args: &SynthesisArgs, reference_audio: PathBuf) -> serde_json::Value {
+fn ensure_distinct_output(
+    source: &std::path::Path,
+    output: &std::path::Path,
+    description: &str,
+) -> Result<(), Box<dyn Error>> {
+    if output.exists() && output.canonicalize()? == source {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Output must not overwrite the {description}."),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn synthesis_request(args: &SynthesisArgs, synthesis: ValidatedSynthesis) -> serde_json::Value {
     json!({
-        "text": args.text,
+        "text": synthesis.text,
         "language": args.language,
-        "ref_audio": reference_audio,
+        "ref_audio": synthesis.reference_audio,
         "ref_text": args.ref_text,
     })
 }
 
-fn validate_wav(audio: &[u8]) -> Result<(), Box<dyn Error>> {
+fn wait_for_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, Box<dyn Error>> {
+    let started = Instant::now();
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Synthesis interrupted; the temporary output was discarded.",
+            )
+            .into());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if started.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Synthesis exceeded the {} second timeout; the worker was stopped.",
+                    timeout.as_secs()
+                ),
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn temporary_output_path(output: &std::path::Path) -> Result<PathBuf, Box<dyn Error>> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let file_name = output
+        .file_name()
+        .ok_or_else(|| io::Error::other("Output path must include a file name"))?
+        .to_string_lossy();
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    Ok(parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        timestamp
+    )))
+}
+
+fn save_bytes_atomically(output: &std::path::Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = temporary_output_path(output)?;
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        fs::write(&temporary, bytes)?;
+        let saved_bytes = fs::read(&temporary)?;
+        if saved_bytes != bytes {
+            return Err(io::Error::other("Saved output did not match generated content").into());
+        }
+        fs::rename(&temporary, output)?;
+        let output_bytes = fs::read(output)?;
+        if output_bytes != bytes {
+            return Err(io::Error::other("Final output did not match generated content").into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn validate_wav(audio: &[u8]) -> Result<u32, Box<dyn Error>> {
     if audio.len() < 12 || &audio[..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
         return Err(io::Error::other("Worker returned an invalid WAV file").into());
     }
-    Ok(())
+    let declared_size = u32::from_le_bytes(audio[4..8].try_into()?) as usize;
+    if declared_size.checked_add(8) != Some(audio.len()) {
+        return Err(io::Error::other("WAV RIFF size does not match the file length").into());
+    }
+
+    let mut format = None;
+    let mut data_size = None;
+    let mut position = 12usize;
+    while position + 8 <= audio.len() {
+        let chunk_id = &audio[position..position + 4];
+        let chunk_size = u32::from_le_bytes(audio[position + 4..position + 8].try_into()?) as usize;
+        let chunk_start = position + 8;
+        let chunk_end = chunk_start
+            .checked_add(chunk_size)
+            .filter(|end| *end <= audio.len())
+            .ok_or_else(|| io::Error::other("WAV chunk exceeds file length"))?;
+
+        if chunk_id == b"fmt " {
+            if chunk_size < 16 {
+                return Err(io::Error::other("WAV format chunk is too short").into());
+            }
+            format = Some((
+                u16::from_le_bytes(audio[chunk_start..chunk_start + 2].try_into()?),
+                u16::from_le_bytes(audio[chunk_start + 2..chunk_start + 4].try_into()?),
+                u32::from_le_bytes(audio[chunk_start + 4..chunk_start + 8].try_into()?),
+                u16::from_le_bytes(audio[chunk_start + 12..chunk_start + 14].try_into()?),
+                u16::from_le_bytes(audio[chunk_start + 14..chunk_start + 16].try_into()?),
+            ));
+        } else if chunk_id == b"data" {
+            data_size = Some(chunk_size);
+        }
+
+        position = chunk_end
+            .checked_add(chunk_size % 2)
+            .ok_or_else(|| io::Error::other("Invalid WAV chunk padding"))?;
+    }
+    if position != audio.len() {
+        return Err(io::Error::other("WAV has an incomplete chunk header").into());
+    }
+
+    let (encoding, channels, sample_rate, block_align, bits_per_sample) =
+        format.ok_or_else(|| io::Error::other("WAV format chunk is missing"))?;
+    let data_size = data_size.ok_or_else(|| io::Error::other("WAV audio data is missing"))?;
+    if encoding != 1
+        || channels == 0
+        || sample_rate == 0
+        || bits_per_sample != 16
+        || channels.checked_mul(2) != Some(block_align)
+        || data_size == 0
+        || data_size % usize::from(block_align) != 0
+    {
+        return Err(io::Error::other("WAV audio format or data is invalid").into());
+    }
+    Ok(sample_rate)
 }

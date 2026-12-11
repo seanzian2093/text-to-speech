@@ -20,6 +20,11 @@ class FakeModel:
         return [np.zeros(2400, dtype=np.float32)], 24000
 
 
+class FailingModel:
+    def generate_voice_clone(self, **kwargs):
+        raise RuntimeError("model inference failed")
+
+
 class WorkerTests(unittest.TestCase):
     def test_synthesize_wav_returns_pcm_wav(self):
         request = {
@@ -109,6 +114,38 @@ class WorkerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_worker_returns_model_failure_instead_of_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.wav"
+            reference.write_bytes(b"test")
+            server = create_server(FailingModel(), "test-model", "cpu", 0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            try:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/synthesize",
+                    data=json.dumps(
+                        {
+                            "text": "你好。",
+                            "language": "Chinese",
+                            "ref_audio": str(reference),
+                            "ref_text": "你好。",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(request)
+                self.assertEqual(raised.exception.code, 500)
+                body = json.loads(raised.exception.read())
+                self.assertIn("model inference failed", body["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
 
 
 if __name__ == "__main__":
