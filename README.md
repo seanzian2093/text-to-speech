@@ -21,6 +21,17 @@ By default, the worker loads `./models/Qwen3-TTS-12Hz-1.7B-Base` on MPS using `f
 
 ## Run
 
+List available local Ollama models with `ollama list`. Refine a text file into a separate draft for review:
+
+```bash
+cargo run -- refine \
+  --input data/speech.txt \
+  --model gemma4:31b\
+  --output generated_texts/refined.txt
+```
+
+The command calls Ollama's local `/api/chat` endpoint at `http://127.0.0.1:11434`, keeps the input file unchanged, and saves only the model's suggested revision. It does not automatically pass the draft to TTS; review or edit the output first.
+
 For development and repeated synthesis, start the Qwen worker in one terminal. It loads the model once and stays running:
 
 ```bash

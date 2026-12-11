@@ -20,12 +20,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Refine text with a local Ollama model and save a reviewable draft.
+    Refine(RefineArgs),
     /// Start the local Qwen3-TTS worker.
     Serve(ServeArgs),
     /// Synthesize a WAV using the running local worker.
     Synthesize(SynthesizeArgs),
     /// Load Qwen3-TTS, synthesize one WAV, then exit.
     Generate(GenerateArgs),
+}
+
+#[derive(Args)]
+struct RefineArgs {
+    /// Text file to refine.
+    #[arg(long)]
+    input: PathBuf,
+    /// Ollama model name as shown by `ollama list`.
+    #[arg(long)]
+    model: String,
+    /// Destination for the suggested revision; the input file is preserved.
+    #[arg(long, default_value = "data/refined.txt")]
+    output: PathBuf,
+    /// Local Ollama base URL (loopback only).
+    #[arg(long, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
 }
 
 #[derive(Args)]
@@ -102,10 +120,122 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
+        Commands::Refine(args) => refine(args),
         Commands::Serve(args) => serve(args),
         Commands::Synthesize(args) => synthesize(args),
         Commands::Generate(args) => generate(args),
     }
+}
+
+fn refine(args: RefineArgs) -> Result<(), Box<dyn Error>> {
+    if args.model.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--model cannot be empty").into());
+    }
+
+    let input_path = args.input.canonicalize()?;
+    if !input_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Input is not a file: {}", input_path.display()),
+        )
+        .into());
+    }
+    if args.output.exists() && args.output.canonicalize()? == input_path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Output must be different from the input file; the original is preserved.",
+        )
+        .into());
+    }
+
+    let original_text = fs::read_to_string(&input_path)?;
+    if original_text.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Input text is empty").into());
+    }
+
+    let endpoint = ollama_chat_endpoint(&args.ollama_url)?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10 * 60))
+        .build()?;
+    let response = client
+        .post(endpoint)
+        .json(&json!({
+            "model": args.model,
+            "stream": false,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a careful speech editor. Improve grammar, clarity, and flow for spoken delivery while preserving the original meaning, facts, names, and tone. Do not add information. Keep the text in its original language. Return only the revised text, without quotes, commentary, or markdown."
+                },
+                {
+                    "role": "user",
+                    "content": original_text
+                }
+            ]
+        }))
+        .send()
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!(
+                    "Cannot connect to local Ollama at {}. Ensure Ollama is running and the requested model is available. ({error})",
+                    args.ollama_url
+                ),
+            )
+        })?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text()?;
+        return Err(io::Error::other(format!("Ollama returned HTTP {status}: {body}")).into());
+    }
+
+    let payload: serde_json::Value = response.json()?;
+    if let Some(error) = payload.get("error").and_then(serde_json::Value::as_str) {
+        return Err(io::Error::other(format!("Ollama error: {error}")).into());
+    }
+    let refined_text = payload
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| io::Error::other("Ollama response did not contain message.content"))?;
+    if refined_text.trim().is_empty() {
+        return Err(io::Error::other("Ollama returned an empty text revision").into());
+    }
+
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    fs::write(&args.output, refined_text)?;
+    println!(
+        "Saved suggested revision to {}. Review it before synthesis.",
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn ollama_chat_endpoint(base_url: &str) -> Result<reqwest::Url, Box<dyn Error>> {
+    let mut url = reqwest::Url::parse(base_url)?;
+    let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+    if url.scheme() != "http"
+        || !is_loopback
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--ollama-url must be a plain HTTP loopback URL such as http://127.0.0.1:11434",
+        )
+        .into());
+    }
+    url.set_path("/api/chat");
+    Ok(url)
 }
 
 fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
@@ -196,11 +326,12 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
     let audio = response.bytes()?;
     validate_wav(&audio)?;
 
-    if let Some(parent) = args.synthesis.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = args.synthesis.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
+
     fs::write(&args.synthesis.output, audio)?;
     println!(
         "Wrote {} (sample rate: {sample_rate} Hz)",
@@ -220,10 +351,10 @@ fn generate(args: GenerateArgs) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    if let Some(parent) = args.synthesis.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = args.synthesis.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     let request = synthesis_request(&args.synthesis, reference_audio);
