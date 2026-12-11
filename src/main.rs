@@ -1,8 +1,9 @@
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
@@ -23,6 +24,8 @@ enum Commands {
     Serve(ServeArgs),
     /// Synthesize a WAV using the running local worker.
     Synthesize(SynthesizeArgs),
+    /// Load Qwen3-TTS, synthesize one WAV, then exit.
+    Generate(GenerateArgs),
 }
 
 #[derive(Args)]
@@ -46,6 +49,33 @@ struct ServeArgs {
 
 #[derive(Args)]
 struct SynthesizeArgs {
+    #[command(flatten)]
+    synthesis: SynthesisArgs,
+    /// Port of the local worker.
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+}
+
+#[derive(Args)]
+struct GenerateArgs {
+    #[command(flatten)]
+    synthesis: SynthesisArgs,
+    /// Python executable containing qwen-tts.
+    #[arg(long, default_value = ".venv/bin/python")]
+    python: PathBuf,
+    /// Path to the Python worker script.
+    #[arg(long, default_value = "scripts/qwen_tts_worker.py")]
+    worker_script: PathBuf,
+    /// Local model directory or Hugging Face model ID.
+    #[arg(long, default_value = "./models/Qwen3-TTS-12Hz-1.7B-Base")]
+    model: String,
+    /// PyTorch device for inference.
+    #[arg(long, default_value = "mps")]
+    device: String,
+}
+
+#[derive(Args)]
+struct SynthesisArgs {
     /// Text to synthesize.
     #[arg(long)]
     text: String,
@@ -61,9 +91,6 @@ struct SynthesizeArgs {
     /// Destination WAV path.
     #[arg(long, default_value = "data/generated.wav")]
     output: PathBuf,
-    /// Port of the local worker.
-    #[arg(long, default_value_t = 8765)]
-    port: u16,
 }
 
 fn main() {
@@ -77,6 +104,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
         Commands::Serve(args) => serve(args),
         Commands::Synthesize(args) => synthesize(args),
+        Commands::Generate(args) => generate(args),
     }
 }
 
@@ -107,27 +135,7 @@ fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
-    if args.text.trim().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--text cannot be empty").into());
-    }
-    if args.ref_text.trim().is_empty() {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidInput, "--ref-text cannot be empty").into(),
-        );
-    }
-
-    let reference_audio = args.ref_audio.canonicalize()?;
-    if !reference_audio.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Reference audio is not a file: {}",
-                reference_audio.display()
-            ),
-        )
-        .into());
-    }
-
+    let reference_audio = validate_synthesis(&args.synthesis)?;
     let base_url = format!("http://127.0.0.1:{}", args.port);
     let client = Client::builder()
         .timeout(Duration::from_secs(30 * 60))
@@ -154,12 +162,7 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let request = json!({
-        "text": args.text,
-        "language": args.language,
-        "ref_audio": reference_audio,
-        "ref_text": args.ref_text,
-    });
+    let request = synthesis_request(&args.synthesis, reference_audio);
     let response = client
         .post(format!("{base_url}/synthesize"))
         .header(CONTENT_TYPE, "application/json")
@@ -191,20 +194,115 @@ fn synthesize(args: SynthesizeArgs) -> Result<(), Box<dyn Error>> {
         .to_str()?
         .to_owned();
     let audio = response.bytes()?;
-    if audio.len() < 12 || &audio[..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
-        return Err(io::Error::other("Qwen worker returned an invalid WAV file").into());
-    }
+    validate_wav(&audio)?;
 
-    if let Some(parent) = args.output.parent() {
+    if let Some(parent) = args.synthesis.output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(&args.output, audio)?;
+    fs::write(&args.synthesis.output, audio)?;
     println!(
         "Wrote {} (sample rate: {sample_rate} Hz)",
-        args.output.display()
+        args.synthesis.output.display()
     );
 
+    Ok(())
+}
+
+fn generate(args: GenerateArgs) -> Result<(), Box<dyn Error>> {
+    let reference_audio = validate_synthesis(&args.synthesis)?;
+    if !args.worker_script.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Worker script not found: {}", args.worker_script.display()),
+        )
+        .into());
+    }
+
+    if let Some(parent) = args.synthesis.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let request = synthesis_request(&args.synthesis, reference_audio);
+    let request_bytes = serde_json::to_vec(&request)?;
+    let mut child = Command::new(&args.python)
+        .arg(&args.worker_script)
+        .arg("--model")
+        .arg(&args.model)
+        .arg("--device")
+        .arg(&args.device)
+        .arg("--once-output")
+        .arg(&args.synthesis.output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("Could not open Python worker stdin").into());
+    };
+    let write_result = stdin.write_all(&request_bytes);
+    drop(stdin);
+    if let Err(error) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(
+            io::Error::other(format!("One-shot Qwen worker exited with status {status}")).into(),
+        );
+    }
+
+    let audio = fs::read(&args.synthesis.output)?;
+    validate_wav(&audio)?;
+    println!("Wrote {}", args.synthesis.output.display());
+    Ok(())
+}
+
+fn validate_synthesis(args: &SynthesisArgs) -> Result<PathBuf, Box<dyn Error>> {
+    if args.text.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--text cannot be empty").into());
+    }
+    if args.ref_text.trim().is_empty() {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "--ref-text cannot be empty").into(),
+        );
+    }
+
+    let reference_audio = args.ref_audio.canonicalize()?;
+    if !reference_audio.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Reference audio is not a file: {}",
+                reference_audio.display()
+            ),
+        )
+        .into());
+    }
+    Ok(reference_audio)
+}
+
+fn synthesis_request(args: &SynthesisArgs, reference_audio: PathBuf) -> serde_json::Value {
+    json!({
+        "text": args.text,
+        "language": args.language,
+        "ref_audio": reference_audio,
+        "ref_text": args.ref_text,
+    })
+}
+
+fn validate_wav(audio: &[u8]) -> Result<(), Box<dyn Error>> {
+    if audio.len() < 12 || &audio[..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
+        return Err(io::Error::other("Worker returned an invalid WAV file").into());
+    }
     Ok(())
 }

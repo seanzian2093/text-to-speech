@@ -8,7 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.qwen_tts_worker import create_server, parse_synthesis_request
+from scripts.qwen_tts_worker import (
+    create_server,
+    parse_synthesis_request,
+    synthesize_wav,
+)
 
 
 class FakeModel:
@@ -17,6 +21,20 @@ class FakeModel:
 
 
 class WorkerTests(unittest.TestCase):
+    def test_synthesize_wav_returns_pcm_wav(self):
+        request = {
+            "text": "你好。",
+            "language": "Chinese",
+            "ref_audio": "reference.wav",
+            "ref_text": "你好。",
+        }
+
+        audio, sample_rate = synthesize_wav(FakeModel(), request)
+
+        self.assertEqual(sample_rate, 24000)
+        self.assertEqual(audio[:4], b"RIFF")
+        self.assertEqual(audio[8:12], b"WAVE")
+
     def test_request_requires_reference_transcript(self):
         with tempfile.TemporaryDirectory() as directory:
             reference = Path(directory) / "reference.wav"

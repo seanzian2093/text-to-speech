@@ -3,6 +3,7 @@ import argparse
 import io
 import json
 import logging
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -57,6 +58,28 @@ def parse_synthesis_request(payload: Any) -> dict[str, str]:
     return values
 
 
+def synthesize_wav(model: Qwen3TTSModel, request: dict[str, str]) -> tuple[bytes, int]:
+    with torch.inference_mode():
+        waveforms, sample_rate = model.generate_voice_clone(
+            text=request["text"],
+            language=request["language"],
+            ref_audio=request["ref_audio"],
+            ref_text=request["ref_text"],
+        )
+    if not waveforms:
+        raise RuntimeError("The model returned no audio.")
+
+    audio_buffer = io.BytesIO()
+    sf.write(
+        audio_buffer,
+        waveforms[0],
+        sample_rate,
+        format="WAV",
+        subtype="PCM_16",
+    )
+    return audio_buffer.getvalue(), sample_rate
+
+
 def make_handler(model: Qwen3TTSModel, model_path: str, device: str) -> type[BaseHTTPRequestHandler]:
     generation_lock = threading.Lock()
 
@@ -106,25 +129,8 @@ def make_handler(model: Qwen3TTSModel, model_path: str, device: str) -> type[Bas
                 return
 
             try:
-                with generation_lock, torch.inference_mode():
-                    waveforms, sample_rate = model.generate_voice_clone(
-                        text=request["text"],
-                        language=request["language"],
-                        ref_audio=request["ref_audio"],
-                        ref_text=request["ref_text"],
-                    )
-                if not waveforms:
-                    raise RuntimeError("The model returned no audio.")
-
-                audio_buffer = io.BytesIO()
-                sf.write(
-                    audio_buffer,
-                    waveforms[0],
-                    sample_rate,
-                    format="WAV",
-                    subtype="PCM_16",
-                )
-                audio = audio_buffer.getvalue()
+                with generation_lock:
+                    audio, sample_rate = synthesize_wav(model, request)
             except Exception as error:
                 LOGGER.exception("Speech generation failed")
                 self._send_json(500, {"error": f"Speech generation failed: {error}"})
@@ -157,6 +163,15 @@ def create_server(
     return server
 
 
+def load_model(model_path: str, device: str) -> Qwen3TTSModel:
+    LOGGER.info("Loading %s on %s using float16", model_path, device)
+    return Qwen3TTSModel.from_pretrained(
+        model_path,
+        device_map=device,
+        dtype=torch.float16,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local Qwen3-TTS HTTP worker.")
     parser.add_argument(
@@ -166,18 +181,38 @@ def main() -> None:
     )
     parser.add_argument("--device", default="mps", help="PyTorch inference device.")
     parser.add_argument("--port", type=int, default=8765, help="Local HTTP port.")
+    parser.add_argument(
+        "--once-output",
+        type=Path,
+        help="Generate one WAV from a JSON request on stdin, then exit.",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    LOGGER.info("Loading %s on %s using float16", args.model, args.device)
-    model = Qwen3TTSModel.from_pretrained(
-        args.model,
-        device_map=args.device,
-        dtype=torch.float16,
-    )
+    if args.once_output is not None:
+        try:
+            request_bytes = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+            if len(request_bytes) > MAX_REQUEST_BYTES:
+                raise RequestError("Request body is too large.")
+            try:
+                payload = json.loads(request_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise RequestError(f"Invalid JSON request: {error}") from error
+            request = parse_synthesis_request(payload)
+        except RequestError as error:
+            parser.error(str(error))
+
+        model = load_model(args.model, args.device)
+        audio, sample_rate = synthesize_wav(model, request)
+        args.once_output.parent.mkdir(parents=True, exist_ok=True)
+        args.once_output.write_bytes(audio)
+        LOGGER.info("Wrote %s (%s Hz)", args.once_output, sample_rate)
+        return
+
+    model = load_model(args.model, args.device)
     server = create_server(model, args.model, args.device, args.port)
     LOGGER.info("Qwen worker ready at http://127.0.0.1:%s", args.port)
     try:

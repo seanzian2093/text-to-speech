@@ -21,7 +21,7 @@ By default, the worker loads `./models/Qwen3-TTS-12Hz-1.7B-Base` on MPS using `f
 
 ## Run
 
-Start the Qwen worker in one terminal. It loads the model once and stays running:
+For development and repeated synthesis, start the Qwen worker in one terminal. It loads the model once and stays running:
 
 ```bash
 cargo run -- serve
@@ -31,14 +31,27 @@ In another terminal, synthesize a short Mandarin test:
 
 ```bash
 cargo run -- synthesize \
-  --text "你好，这是一句用于测试克隆声音的短句。" \
+  --text "你好，我是安如强，这是我的克隆声音。" \
   --language Chinese \
   --ref-audio data/reference.wav \
-  --ref-text "替换为 reference.wav 中实际说出的完整普通话转录" \
-  --output data/generated.wav
+  --ref-text "直接挑战了他们的生意也好，或者是，他们的这个, 这个这个这个， 你断人钱财等于是要杀人父母" \
+  --output generated_waves/test1.wav
 ```
 
 `--ref-text` must be the accurate transcript of the reference recording, not the text to synthesize. The CLI writes a WAV file and creates its output directory if needed. Run `cargo run -- --help`, `cargo run -- serve --help`, or `cargo run -- synthesize --help` for options.
+
+For occasional use, run the one-shot pipeline instead. It launches Python, loads the model, writes one WAV, and exits without requiring a separately running worker:
+
+```bash
+cargo run -- generate \
+  --text "你好，我是安如强，这是我的克隆声音。" \
+  --language Chinese \
+  --ref-audio data/reference.wav \
+  --ref-text "直接挑战了他们的生意也好，或者是，他们的这个, 这个这个这个， 你断人钱财等于是要杀人父母" \
+  --output generated_waves/test2.wav
+```
+
+Both modes use the same local model, Python environment, and MPS/float16 defaults. Override `--python`, `--worker-script`, `--model`, or `--device` on `serve` or `generate` if needed.
 
 ## Worker API
 
